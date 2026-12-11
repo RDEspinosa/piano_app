@@ -1,0 +1,474 @@
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter_midi_command/flutter_midi_command.dart';
+import 'package:flutter_midi_command/flutter_midi_command_messages.dart';
+import 'mic.dart';
+import 'sound.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setPreferredOrientations(
+      [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  runApp(MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark(),
+      home: const PianoPage()));
+}
+
+class Note {
+  Note(this.pitch, this.start, this.length);
+  final int pitch;
+  final double start, length;
+  bool right = true;
+}
+
+// Lector MIDI
+List<Note> parseMidi(Uint8List d) {
+  var p = 0;
+  int u8() => d[p++];
+  int numB(int k) {
+    var v = 0;
+    while (k-- > 0) v = v * 256 + u8();
+    return v;
+  }
+  int vlq() {
+    var v = 0, b = 0;
+    do {
+      b = u8();
+      v = v * 128 + (b & 127);
+    } while (b >= 128);
+    return v;
+  }
+  if (numB(4) != 0x4D546864) throw const FormatException('No es MIDI');
+  final headerLen = numB(4);
+  numB(2);
+  final count = numB(2), div = numB(2);
+  p += headerLen - 6;
+  final tempos = <List<int>>[];
+  final tracks = <int, List<List<int>>>{};
+  for (var i = 0; i < count && p + 8 <= d.length;) {
+    final type = numB(4), len = numB(4), end = min(d.length, p + len);
+    if (type != 0x4D54726B) {
+      p = end;
+      continue;
+    }
+    var tick = 0, status = 0;
+    final open = <int, List<int>>{};
+    while (p < end) {
+      tick += vlq();
+      if (d[p] >= 128) status = u8();
+      if (status == 255) {
+        final t = u8(), l = vlq();
+        if (t == 81) {
+          tempos.add([tick, numB(3)]);
+        } else {
+          p += l;
+        }
+        continue;
+      }
+      if (status == 240 || status == 247) {
+        final l = vlq();
+        p += l;
+        continue;
+      }
+      final cmd = status & 240, ch = status & 15, a = u8();
+      final b = (cmd == 192 || cmd == 208) ? 0 : u8();
+      final key = ch * 128 + a;
+      if (cmd == 144 && b > 0) {
+        (open[key] ??= []).add(tick);
+      } else if ((cmd == 128 || cmd == 144) &&
+          (open[key]?.isNotEmpty ?? false)) {
+        final on = open[key]!.removeAt(0);
+        if (ch != 9) (tracks[i * 16 + ch] ??= []).add([a, on, tick]);
+      }
+    }
+    p = end;
+    i++;
+  }
+  tempos.sort((a, b) => a[0] - b[0]);
+  double secs(int tick) {
+    var s = 0.0, last = 0, us = 500000;
+    for (final t in tempos) {
+      if (t[0] >= tick) break;
+      s += (t[0] - last) * us;
+      last = t[0];
+      us = t[1];
+    }
+    return (s + (tick - last) * us) / div / 1e6;
+  }
+  final groups = tracks.values
+      .map((t) => t
+          .map((n) => Note(n[0], secs(n[1]), secs(n[2]) - secs(n[1])))
+          .toList())
+      .toList();
+  double avg(List<Note> g) => g.fold(0, (s, n) => s + n.pitch) / g.length;
+  groups.sort((a, b) => avg(b).compareTo(avg(a)));
+  for (var i = 0; i < groups.length; i++) {
+    for (final n in groups[i]) {
+      n.right = groups.length == 1
+          ? n.pitch >= 60
+          : groups.length == 2
+              ? i == 0
+              : avg(groups[i]) >= 60;
+    }
+  }
+  return groups.expand((g) => g).toList()
+    ..sort((a, b) => a.start.compareTo(b.start));
+}
+
+class PianoPage extends StatefulWidget {
+  const PianoPage({super.key});
+  @override
+  State<PianoPage> createState() => _PianoPageState();
+}
+
+class _PianoPageState extends State<PianoPage>
+    with SingleTickerProviderStateMixin {
+  final midi = MidiCommand();
+  static const usb = MethodChannel('piano/usb');
+  static const usbEvents = EventChannel('piano/usb_events');
+  late final Ticker ticker;
+  List<Note> notes = [];
+  final held = <int>{};
+  final pressedAt = <int, int>{};
+  final clock = Stopwatch()..start();
+  final mic = MicListener();
+  final synth = Synth();
+  bool micOn = false;
+  int waitStart = 0;
+  String lastInput = '';
+  double time = -2, speed = 1, duration = 1;
+  bool playing = false, waitMode = true;
+  String hand = 'Ambas', title = 'Carga un archivo .mid';
+  Duration last = Duration.zero;
+  double? waitingAt;
+
+  @override
+  void initState() {
+    super.initState();
+    ticker = createTicker(tick)..start();
+    synth.init();
+    mic.expected = () {
+      final at = waitingAt;
+      if (at == null) return <int>{};
+      return notes
+          .where((n) => mine(n) && n.start >= at && n.start - at < 0.04)
+          .map((n) => n.pitch)
+          .toSet();
+    };
+    midi.configureBleTransport(null);
+    midi.onMidiDataReceived?.listen((e) {
+      final m = e.message;
+      if (m is NoteOnMessage && m.velocity > 0) {
+        held.add(m.note);
+        press(m.note, 'MIDI');
+      } else if (m is NoteOnMessage) {
+        held.remove(m.note);
+        synth.off(m.note);
+      } else if (m is NoteOffMessage) {
+        held.remove(m.note);
+        synth.off(m.note);
+      }
+    });
+    midi.onMidiSetupChanged?.listen((_) => connect());
+    connect();
+    if (Platform.isAndroid) {
+      usbEvents.receiveBroadcastStream().listen((e) {
+        final data = List<int>.from(e as List);
+        if (data[1] > 0) {
+          held.add(data[0]);
+          press(data[0], 'MIDI');
+        } else {
+          held.remove(data[0]);
+          synth.off(data[0]);
+        }
+      });
+    }
+  }
+
+  void press(int note, String source) {
+    pressedAt[note] = clock.elapsedMilliseconds;
+    // Con el micrófono activo la app no suena, para no escucharse a sí misma
+    if (source == 'MIDI' && !micOn) synth.on(note);
+    lastInput = '$source: ${PianoPainter.names[note % 12]}${note ~/ 12 - 1}';
+  }
+
+  Future<void> toggleMic() async {
+    if (micOn) {
+      await mic.stop();
+      micOn = false;
+      return;
+    }
+    micOn = await mic.start((note) {
+      press(note, 'Mic');
+      held.add(note);
+      Future.delayed(
+          const Duration(milliseconds: 250), () => held.remove(note));
+    });
+    if (!micOn) message('Falta el permiso del micrófono');
+  }
+
+  Future<void> showDevices() async {
+    if (Platform.isAndroid) {
+      final status = await usb.invokeMethod<String>('connect');
+      if (!mounted) return;
+      showDialog(
+          context: context,
+          builder: (_) => AlertDialog(
+              title: const Text('Teclado USB'), content: Text(status ?? '')));
+      return;
+    }
+    await connect();
+    final list = await midi.devices ?? <MidiDevice>[];
+    if (!mounted) return;
+    showDialog(
+        context: context,
+        builder: (_) => AlertDialog(
+            title: const Text('Dispositivos MIDI'),
+            content: Text(list.isEmpty
+                ? 'Android no detecta ningún dispositivo'
+                : list
+                    .map((d) =>
+                        '${d.name} (${d.type}): ${d.connected ? "conectado" : "sin conectar"}')
+                    .join('\n'))));
+  }
+
+  Future<void> connect() async {
+    if (Platform.isAndroid) return; // Android usa MainActivity.kt
+    for (final device in await midi.devices ?? <MidiDevice>[]) {
+      if (device.connected) continue;
+      try {
+        await midi.connectToDevice(device);
+        message('Conectado: ${device.name}');
+      } catch (e) {
+        message('No se pudo conectar: $e');
+      }
+    }
+  }
+
+  void message(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  bool mine(Note n) => hand == 'Ambas' || (hand == 'Derecha') == n.right;
+
+  void seek(double t) {
+    time = t;
+    waitingAt = null;
+    pressedAt.clear();
+  }
+
+  void tick(Duration now) {
+    final dt = min((now - last).inMicroseconds / 1e6, 0.05);
+    last = now;
+    if (playing) {
+      var next = time + dt * speed;
+      if (waitMode) {
+        // Primer acorde pendiente entre la posición actual y la siguiente
+        final due = notes.where(
+            (n) => mine(n) && n.start >= time && n.start <= next);
+        if (due.isNotEmpty) {
+          final at = due.first.start;
+          final chord = notes
+              .where((n) => mine(n) && n.start >= at && n.start - at < 0.04)
+              .toList();
+          if (waitingAt != at) {
+            waitingAt = at;
+            waitStart = clock.elapsedMilliseconds;
+          }
+          // Acepta teclas pulsadas hasta 350 ms antes de tiempo
+          if (chord.every(
+              (n) => (pressedAt[n.pitch] ?? -9999) >= waitStart - 350)) {
+            for (final n in chord) {
+              pressedAt.remove(n.pitch);
+            }
+            next = at + 0.041;
+            waitingAt = null;
+          } else {
+            next = at;
+          }
+        }
+      }
+      time = next;
+      if (time > duration + 1) {
+        playing = false;
+        seek(-2);
+      }
+    }
+    setState(() {});
+  }
+
+  Future<void> load() async {
+    playing = false;
+    final file = await openFile();
+    if (file == null) return;
+    try {
+      final result = parseMidi(await file.readAsBytes());
+      if (result.isEmpty) throw const FormatException('Sin notas');
+      notes = result;
+      duration = result.map((n) => n.start + n.length).reduce(max);
+      title = file.name;
+      seek(-2);
+    } catch (e) {
+      message('No se pudo leer el archivo: $e');
+    }
+  }
+
+  @override
+  void dispose() {
+    ticker.dispose();
+    midi.dispose();
+    mic.stop();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: Column(children: [
+          Container(
+            color: const Color(0xFF222222),
+            child: Row(children: [
+              IconButton(
+                  icon: const Icon(Icons.folder_open), onPressed: load),
+              IconButton(
+                  icon: Icon(playing ? Icons.pause : Icons.play_arrow),
+                  onPressed: () => playing = !playing),
+              IconButton(
+                  icon: const Icon(Icons.replay),
+                  onPressed: () => seek(-2)),
+              Expanded(child: Text('$title   $lastInput', overflow: TextOverflow.ellipsis)),
+              FilterChip(
+                  label: const Text('Espera'),
+                  selected: waitMode,
+                  onSelected: (v) => waitMode = v),
+              const SizedBox(width: 8),
+              DropdownButton<String>(
+                  value: hand,
+                  items: ['Ambas', 'Derecha', 'Izquierda']
+                      .map((h) => DropdownMenuItem(value: h, child: Text(h)))
+                      .toList(),
+                  onChanged: (h) => hand = h!),
+              SizedBox(
+                  width: 100,
+                  child: Slider(
+                      min: 0.25,
+                      max: 1.5,
+                      divisions: 5,
+                      label: '${(speed * 100).round()}%',
+                      value: speed,
+                      onChanged: (v) => speed = v)),
+              IconButton(
+                  icon: Icon(micOn ? Icons.mic : Icons.mic_off),
+                  onPressed: toggleMic),
+              IconButton(
+                  icon: const Icon(Icons.usb), onPressed: showDevices),
+            ]),
+          ),
+          SizedBox(
+              height: 24,
+              child: Slider(
+                  max: duration,
+                  value: time.clamp(0.0, duration),
+                  onChanged: seek)),
+          Expanded(
+              child: CustomPaint(
+                  size: Size.infinite, painter: PianoPainter(this))),
+        ]),
+      ),
+    );
+  }
+}
+
+class PianoPainter extends CustomPainter {
+  PianoPainter(this.s);
+  final _PianoPageState s;
+  static const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+  bool isBlack(int n) => const [1, 3, 6, 8, 10].contains(n % 12);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    var lo = 60, hi = 84;
+    if (s.notes.isNotEmpty) {
+      lo = s.notes.map((n) => n.pitch).reduce(min) ~/ 12 * 12;
+      hi = max(lo + 24, (s.notes.map((n) => n.pitch).reduce(max) ~/ 12 + 1) * 12);
+    }
+    final whites = [for (var n = lo; n < hi; n++) if (!isBlack(n)) n].length;
+    final w = size.width / whites, top = size.height * 0.55;
+    final keys = <int, Rect>{};
+    var x = 0.0;
+    for (var n = lo; n < hi; n++) {
+      if (isBlack(n)) {
+        keys[n] = Rect.fromLTWH(x - w * 0.3, top, w * 0.6, (size.height - top) * 0.6);
+      } else {
+        keys[n] = Rect.fromLTWH(x, top, w, size.height - top);
+        x += w;
+      }
+    }
+    final paint = Paint();
+    for (final e in keys.entries) {
+      paint.color = Color(isBlack(e.key) ? 0xFF000000 : 0xFF121212);
+      canvas.drawRect(Rect.fromLTWH(e.value.left, 0, e.value.width, top), paint);
+    }
+    canvas.save();
+    canvas.clipRect(Rect.fromLTWH(0, 0, size.width, top));
+    final pps = top / 3;
+    final lit = <int>{};
+    for (final n in s.notes) {
+      final k = keys[n.pitch];
+      final bottom = top - (n.start - s.time) * pps;
+      if (n.start <= s.time && s.time < n.start + n.length) lit.add(n.pitch);
+      if (k == null || bottom < 0 || bottom - n.length * pps > top) continue;
+      paint.color = Color(n.right ? 0xFFFFBB33 : 0xFFFF8800)
+          .withAlpha(s.mine(n) ? 255 : 80);
+      canvas.drawRRect(
+          RRect.fromLTRBR(k.left + 1, bottom - n.length * pps, k.right - 1,
+              bottom - 2, const Radius.circular(4)),
+          paint);
+    }
+    canvas.restore();
+    for (final black in [false, true]) {
+      for (final e in keys.entries.where((e) => isBlack(e.key) == black)) {
+        paint.color = s.held.contains(e.key)
+            ? const Color(0xFF66DD77)
+            : lit.contains(e.key)
+                ? const Color(0xFFFFA544)
+                : Color(black ? 0xFF111111 : 0xFFFEFEF8);
+        canvas.drawRRect(
+            RRect.fromRectAndRadius(e.value.deflate(0.7), const Radius.circular(4)),
+            paint);
+        if (black) continue;
+        final octave = e.key ~/ 12 - 1;
+        final text = TextPainter(
+            text: TextSpan(
+                text: '${names[e.key % 12]}$octave',
+                style: TextStyle(
+                    color: Colors.black,
+                    fontSize: min(11.0, w * 0.4),
+                    backgroundColor: const [
+                      Color(0xFFF5EDB0),
+                      Color(0xFFBBFABB),
+                      Color(0xFF80DED9),
+                      Color(0xFF99B7F2)
+                    ][(octave - 3).clamp(0, 3)])),
+            textDirection: TextDirection.ltr)
+          ..layout();
+        text.paint(canvas,
+            Offset(e.value.center.dx - text.width / 2, size.height - 18));
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(PianoPainter old) => true;
+}
