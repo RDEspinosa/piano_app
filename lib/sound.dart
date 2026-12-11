@@ -12,7 +12,7 @@ class Synth {
     if (!SoLoud.instance.isInitialized) {
       await SoLoud.instance.init(bufferSize: 512);
     }
-    for (var n = 36; n <= 96; n++) {
+    for (var n = 21; n <= 108; n++) {
       _sources[n] = await SoLoud.instance.loadMem('note$n.wav', _wav(n));
       await Future.delayed(Duration.zero);
     }
@@ -54,6 +54,15 @@ class Synth {
     final source = _sources[note];
     if (source == null) return;
     _playing[note] = SoLoud.instance.play(source);
+  }
+
+  // Nota del acompañamiento: suena y se apaga sola
+  void playFor(int note, double seconds) {
+    final source = _sources[note];
+    if (source == null) return;
+    final handle = SoLoud.instance.play(source, volume: 0.6);
+    final end = Duration(milliseconds: (seconds * 1000).round() + 150);
+    SoLoud.instance.scheduleStop(handle, end);
   }
 
   void click() {

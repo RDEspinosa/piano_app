@@ -154,7 +154,7 @@ class _PianoPageState extends State<PianoPage>
   Duration last = Duration.zero;
   double? waitingAt;
   double? loopA, loopB;
-  bool metronome = false, countIn = true, ramp = false;
+  bool listenMode = false, metronome = false, countIn = true, ramp = false;
   double countLeft = 0; // segundos que faltan de la cuenta regresiva
 
   void togglePlay() {
@@ -190,6 +190,8 @@ class _PianoPageState extends State<PianoPage>
                     ],
                     selected: {hand},
                     onSelectionChanged: (v) => refresh(() => hand = v.first)),
+                option('Escuchar (la app toca todo)', listenMode,
+                    (v) => listenMode = v),
                 option('Modo espera', waitMode, (v) => waitMode = v),
                 option('Cuenta regresiva', countIn, (v) => countIn = v),
                 option('Metrónomo (sin micrófono)', metronome,
@@ -346,7 +348,7 @@ class _PianoPageState extends State<PianoPage>
       countLeft -= dt;
     } else if (playing) {
       var next = time + dt * speed;
-      if (waitMode) {
+      if (waitMode && !listenMode) {
         // Primer acorde pendiente entre la posición actual y la siguiente
         final due = notes.where(
             (n) => mine(n) && n.start >= time && n.start <= next);
@@ -378,10 +380,20 @@ class _PianoPageState extends State<PianoPage>
           (time < 0 || next ~/ midiBeat != time ~/ midiBeat)) {
         synth.click();
       }
+      // Acompañamiento: la otra mano, o todo en modo Escuchar
+      if (!micOn) {
+        for (final n in notes) {
+          if (n.start >= time &&
+              n.start < next &&
+              (listenMode || !mine(n))) {
+            synth.playFor(n.pitch, n.length / speed);
+          }
+        }
+      }
       time = next;
       if (loopB != null && time >= loopB!) {
         seek(loopA!);
-        if (ramp && waitMode && speed < 1) speed = min(1.0, speed + 0.05);
+        if (ramp && waitMode && !listenMode && speed < 1) speed = min(1.0, speed + 0.05);
       }
       if (time > duration + 1) {
         playing = false;
