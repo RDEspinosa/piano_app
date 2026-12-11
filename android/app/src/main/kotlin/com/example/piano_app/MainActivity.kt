@@ -77,6 +77,11 @@ class MainActivity : FlutterActivity() {
                     val note = buffer[i + 2].toInt() and 0x7F
                     val velocity = if (code == 9) buffer[i + 3].toInt() and 0x7F else 0
                     if (code == 8 || code == 9) main.post { sink?.success(listOf(note, velocity)) }
+                    // Pedal de sostenido (control 64): se envía como nota -1
+                    if (code == 11 && note == 64) {
+                        val value = buffer[i + 3].toInt() and 0x7F
+                        main.post { sink?.success(listOf(-1, value)) }
+                    }
                     i += 4
                 }
                 if (count < 0) Thread.sleep(5)

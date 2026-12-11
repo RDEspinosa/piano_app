@@ -192,6 +192,18 @@ class _PianoPageState extends State<PianoPage>
                     onSelectionChanged: (v) => refresh(() => hand = v.first)),
                 option('Escuchar (la app toca todo)', listenMode,
                     (v) => listenMode = v),
+                ListTile(
+                    leading: const Icon(Icons.volume_up),
+                    title: const Text('Probar sonido'),
+                    subtitle: Text(micOn
+                        ? 'Apaga el micrófono para oír la app'
+                        : synth.status),
+                    onTap: () => synth.playFor(60, 1)),
+                const ListTile(
+                    dense: true,
+                    title: Text('Sonido: Salamander Grand Piano'),
+                    subtitle: Text(
+                        'Alexander Holm, licencia CC BY 3.0 (creativecommons.org/licenses/by/3.0)')),
                 option('Modo espera', waitMode, (v) => waitMode = v),
                 option('Cuenta regresiva', countIn, (v) => countIn = v),
                 option('Metrónomo (sin micrófono)', metronome,
@@ -228,7 +240,12 @@ class _PianoPageState extends State<PianoPage>
     ticker = createTicker(tick)..start();
     // Al abrir la app se muestra la biblioteca
     WidgetsBinding.instance.addPostFrameCallback((_) => load());
-    synth.init();
+    synth.init().then((_) {
+      if (synth.error.isNotEmpty) message(synth.status);
+    }).catchError((Object e) {
+      synth.error = '$e';
+      message(synth.status);
+    });
     mic.expected = () {
       final at = waitingAt;
       if (at == null) return <int>{};
@@ -256,7 +273,11 @@ class _PianoPageState extends State<PianoPage>
     if (Platform.isAndroid) {
       usbEvents.receiveBroadcastStream().listen((e) {
         final data = List<int>.from(e as List);
-        if (data[1] > 0) {
+        if (data[0] < 0) {
+          synth.pedal(data[1] >= 64);
+          lastInput = data[1] >= 64 ? 'Pedal pisado' : 'Pedal suelto';
+        } else if (data[1] > 0) {
+          synth.force = data[1] / 127;
           held.add(data[0]);
           press(data[0], 'MIDI');
         } else {
