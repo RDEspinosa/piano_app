@@ -16,6 +16,7 @@ void main() {
       [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
   runApp(MaterialApp(
+      title: appName,
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark(),
       home: const PianoPage()));
@@ -29,6 +30,9 @@ class Note {
 }
 
 // Lector MIDI
+const appName = 'TeclaViva';
+double midiBeat = 0.5; // segundos por pulso (tempo inicial)
+
 List<Note> parseMidi(Uint8List d) {
   var p = 0;
   int u8() => d[p++];
@@ -92,6 +96,7 @@ List<Note> parseMidi(Uint8List d) {
     i++;
   }
   tempos.sort((a, b) => a[0] - b[0]);
+  midiBeat = tempos.isEmpty ? 0.5 : tempos.first[1] / 1e6;
   double secs(int tick) {
     var s = 0.0, last = 0, us = 500000;
     for (final t in tempos) {
@@ -145,9 +150,75 @@ class _PianoPageState extends State<PianoPage>
   String lastInput = '';
   double time = -2, speed = 1, duration = 1;
   bool playing = false, waitMode = true;
-  String hand = 'Ambas', title = 'Carga un archivo .mid';
+  String hand = 'Ambas', title = '$appName: carga un archivo .mid';
   Duration last = Duration.zero;
   double? waitingAt;
+  double? loopA, loopB;
+  bool metronome = false, countIn = true, ramp = false;
+  double countLeft = 0; // segundos que faltan de la cuenta regresiva
+
+  void togglePlay() {
+    playing = !playing;
+    countLeft = playing && countIn ? 4 * midiBeat / speed : 0;
+  }
+
+  void openSettings() {
+    showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) => StatefulBuilder(builder: (_, refresh) {
+              Widget option(String text, bool value, void Function(bool) apply) =>
+                  SwitchListTile(
+                      dense: true,
+                      title: Text(text),
+                      value: value,
+                      onChanged: (v) => refresh(() => apply(v)));
+              return SafeArea(
+                  child: ListView(shrinkWrap: true, children: [
+                ListTile(
+                    title: Text('Velocidad ${(speed * 100).round()}%'),
+                    subtitle: Slider(
+                        min: 0.25,
+                        max: 1.5,
+                        divisions: 25,
+                        value: speed,
+                        onChanged: (v) => refresh(() => speed = v))),
+                SegmentedButton<String>(
+                    segments: [
+                      for (final h in ['Ambas', 'Derecha', 'Izquierda'])
+                        ButtonSegment(value: h, label: Text(h))
+                    ],
+                    selected: {hand},
+                    onSelectionChanged: (v) => refresh(() => hand = v.first)),
+                option('Modo espera', waitMode, (v) => waitMode = v),
+                option('Cuenta regresiva', countIn, (v) => countIn = v),
+                option('Metrónomo (sin micrófono)', metronome,
+                    (v) => metronome = v),
+                option('Subir 5% en cada vuelta A-B (con espera)', ramp,
+                    (v) => ramp = v),
+              ]));
+            }));
+  }
+
+  // Activa un fragmento de 8 segundos que se ajusta arrastrando la barra
+  void toggleLoop() {
+    if (loopA != null) {
+      loopA = loopB = null;
+      return;
+    }
+    if (notes.isEmpty) {
+      message('Carga primero una canción');
+      return;
+    }
+    var start = time.clamp(0.0, duration).toDouble();
+    if (duration - start < 8) start = max(0.0, duration - 8);
+    loopA = start;
+    loopB = min(duration, start + 8);
+    seek(start);
+  }
+
+  String clockText(double t) =>
+      '${t ~/ 60}:${(t.toInt() % 60).toString().padLeft(2, '0')}';
 
   @override
   void initState() {
@@ -269,7 +340,9 @@ class _PianoPageState extends State<PianoPage>
   void tick(Duration now) {
     final dt = min((now - last).inMicroseconds / 1e6, 0.05);
     last = now;
-    if (playing) {
+    if (playing && countLeft > 0) {
+      countLeft -= dt;
+    } else if (playing) {
       var next = time + dt * speed;
       if (waitMode) {
         // Primer acorde pendiente entre la posición actual y la siguiente
@@ -297,7 +370,17 @@ class _PianoPageState extends State<PianoPage>
           }
         }
       }
+      if (metronome &&
+          !micOn &&
+          next >= 0 &&
+          (time < 0 || next ~/ midiBeat != time ~/ midiBeat)) {
+        synth.click();
+      }
       time = next;
+      if (loopB != null && time >= loopB!) {
+        seek(loopA!);
+        if (ramp && waitMode && speed < 1) speed = min(1.0, speed + 0.05);
+      }
       if (time > duration + 1) {
         playing = false;
         seek(-2);
@@ -316,6 +399,7 @@ class _PianoPageState extends State<PianoPage>
       notes = result;
       duration = result.map((n) => n.start + n.length).reduce(max);
       title = file.name;
+      loopA = loopB = null;
       seek(-2);
     } catch (e) {
       message('No se pudo leer el archivo: $e');
@@ -343,44 +427,44 @@ class _PianoPageState extends State<PianoPage>
                   icon: const Icon(Icons.folder_open), onPressed: load),
               IconButton(
                   icon: Icon(playing ? Icons.pause : Icons.play_arrow),
-                  onPressed: () => playing = !playing),
+                  onPressed: togglePlay),
               IconButton(
                   icon: const Icon(Icons.replay),
                   onPressed: () => seek(-2)),
               Expanded(child: Text('$title   $lastInput', overflow: TextOverflow.ellipsis)),
-              FilterChip(
-                  label: const Text('Espera'),
-                  selected: waitMode,
-                  onSelected: (v) => waitMode = v),
-              const SizedBox(width: 8),
-              DropdownButton<String>(
-                  value: hand,
-                  items: ['Ambas', 'Derecha', 'Izquierda']
-                      .map((h) => DropdownMenuItem(value: h, child: Text(h)))
-                      .toList(),
-                  onChanged: (h) => hand = h!),
-              SizedBox(
-                  width: 100,
-                  child: Slider(
-                      min: 0.25,
-                      max: 1.5,
-                      divisions: 5,
-                      label: '${(speed * 100).round()}%',
-                      value: speed,
-                      onChanged: (v) => speed = v)),
+              IconButton(
+                  icon: Icon(loopA == null ? Icons.repeat : Icons.repeat_on),
+                  onPressed: toggleLoop),
               IconButton(
                   icon: Icon(micOn ? Icons.mic : Icons.mic_off),
                   onPressed: toggleMic),
               IconButton(
                   icon: const Icon(Icons.usb), onPressed: showDevices),
+              IconButton(
+                  icon: const Icon(Icons.tune), onPressed: openSettings),
             ]),
           ),
           SizedBox(
-              height: 24,
-              child: Slider(
-                  max: duration,
-                  value: time.clamp(0.0, duration),
-                  onChanged: seek)),
+              height: 32,
+              child: loopA == null
+                  ? Slider(
+                      max: duration,
+                      value: time.clamp(0.0, duration).toDouble(),
+                      onChanged: seek)
+                  : Row(children: [
+                      Text('  A ${clockText(loopA!)}'),
+                      Expanded(
+                          child: RangeSlider(
+                              max: duration,
+                              values: RangeValues(loopA!, loopB!),
+                              onChanged: (v) {
+                                if (v.end - v.start < 1) return;
+                                loopA = v.start;
+                                loopB = v.end;
+                                seek(v.start);
+                              })),
+                      Text('B ${clockText(loopB!)}  '),
+                    ])),
           Expanded(
               child: CustomPaint(
                   size: Size.infinite, painter: PianoPainter(this))),
@@ -422,28 +506,55 @@ class PianoPainter extends CustomPainter {
     }
     canvas.save();
     canvas.clipRect(Rect.fromLTWH(0, 0, size.width, top));
-    final pps = top / 3;
-    final lit = <int>{};
+    final pps = top / 5; // 5 segundos de anticipación
+    final lit = <int, Color>{};
     for (final n in s.notes) {
       final k = keys[n.pitch];
       final bottom = top - (n.start - s.time) * pps;
-      if (n.start <= s.time && s.time < n.start + n.length) lit.add(n.pitch);
+      final color = Color(n.right ? 0xFFFFBB33 : 0xFF35D0C0);
+      if (n.start <= s.time && s.time < n.start + n.length) {
+        lit[n.pitch] = color;
+      }
       if (k == null || bottom < 0 || bottom - n.length * pps > top) continue;
-      paint.color = Color(n.right ? 0xFFFFBB33 : 0xFFFF8800)
+      paint.color = color
           .withAlpha(s.mine(n) ? 255 : 80);
       canvas.drawRRect(
           RRect.fromLTRBR(k.left + 1, bottom - n.length * pps, k.right - 1,
               bottom - 2, const Radius.circular(4)),
           paint);
+      // Nombre de la nota en el borde inferior de la barra
+      final label = TextPainter(
+          text: TextSpan(
+              text: k.width < 24
+                  ? names[n.pitch % 12]
+                  : '${names[n.pitch % 12]}${n.pitch ~/ 12 - 1}',
+              style: const TextStyle(
+                  color: Colors.black,
+                  fontSize: 10,
+                  fontWeight: FontWeight.bold)),
+          textDirection: TextDirection.ltr)
+        ..layout();
+      if (n.length * pps >= label.height) {
+        label.paint(canvas,
+            Offset(k.center.dx - label.width / 2, bottom - label.height - 2));
+      }
     }
     canvas.restore();
+    if (s.countLeft > 0) {
+      final count = TextPainter(
+          text: TextSpan(
+              text: '${(s.countLeft / (midiBeat / s.speed)).ceil()}',
+              style: const TextStyle(color: Colors.white, fontSize: 64)),
+          textDirection: TextDirection.ltr)
+        ..layout();
+      count.paint(canvas, Offset((size.width - count.width) / 2, top / 3));
+    }
     for (final black in [false, true]) {
       for (final e in keys.entries.where((e) => isBlack(e.key) == black)) {
         paint.color = s.held.contains(e.key)
-            ? const Color(0xFF66DD77)
-            : lit.contains(e.key)
-                ? const Color(0xFFFFA544)
-                : Color(black ? 0xFF111111 : 0xFFFEFEF8);
+            ? const Color(0xFF8F7BFF)
+            : lit[e.key] ??
+                Color(black ? 0xFF111111 : 0xFFFEFEF8);
         canvas.drawRRect(
             RRect.fromRectAndRadius(e.value.deflate(0.7), const Radius.circular(4)),
             paint);

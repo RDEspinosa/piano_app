@@ -56,6 +56,13 @@ class Synth {
     _playing[note] = SoLoud.instance.play(source);
   }
 
+  void click() {
+    final source = _sources[96];
+    if (source == null) return;
+    final handle = SoLoud.instance.play(source, volume: 0.4);
+    SoLoud.instance.scheduleStop(handle, const Duration(milliseconds: 40));
+  }
+
   void off(int note) {
     final handle = _playing.remove(note);
     if (handle == null) return;
