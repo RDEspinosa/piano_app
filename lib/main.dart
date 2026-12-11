@@ -4,9 +4,9 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
-import 'package:file_selector/file_selector.dart';
 import 'package:flutter_midi_command/flutter_midi_command.dart';
 import 'package:flutter_midi_command/flutter_midi_command_messages.dart';
+import 'library.dart';
 import 'mic.dart';
 import 'sound.dart';
 
@@ -224,6 +224,8 @@ class _PianoPageState extends State<PianoPage>
   void initState() {
     super.initState();
     ticker = createTicker(tick)..start();
+    // Al abrir la app se muestra la biblioteca
+    WidgetsBinding.instance.addPostFrameCallback((_) => load());
     synth.init();
     mic.expected = () {
       final at = waitingAt;
@@ -391,14 +393,19 @@ class _PianoPageState extends State<PianoPage>
 
   Future<void> load() async {
     playing = false;
-    final file = await openFile();
-    if (file == null) return;
+    final path = await Navigator.push<String>(
+        context, MaterialPageRoute(builder: (_) => const LibraryPage()));
+    if (path == null) return;
     try {
-      final result = parseMidi(await file.readAsBytes());
+      final result = parseMidi(await File(path).readAsBytes());
       if (result.isEmpty) throw const FormatException('Sin notas');
       notes = result;
       duration = result.map((n) => n.start + n.length).reduce(max);
-      title = file.name;
+      title = File(path)
+          .uri
+          .pathSegments
+          .last
+          .replaceAll(RegExp(r'\.midi?$', caseSensitive: false), '');
       loopA = loopB = null;
       seek(-2);
     } catch (e) {
@@ -424,7 +431,7 @@ class _PianoPageState extends State<PianoPage>
             color: const Color(0xFF222222),
             child: Row(children: [
               IconButton(
-                  icon: const Icon(Icons.folder_open), onPressed: load),
+                  icon: const Icon(Icons.library_music), onPressed: load),
               IconButton(
                   icon: Icon(playing ? Icons.pause : Icons.play_arrow),
                   onPressed: togglePlay),
